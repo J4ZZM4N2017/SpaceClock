@@ -34,6 +34,23 @@ enum Defaults {
         get { store.string(forKey: "customFontName") ?? "" }
         set { store.set(newValue, forKey: "customFontName") }
     }
+    static var showWeather: Bool {
+        get { store.object(forKey: "showWeather") as? Bool ?? false }
+        set { store.set(newValue, forKey: "showWeather") }
+    }
+    static var weatherLocation: WeatherLocation? {
+        get {
+            guard let data = store.data(forKey: "weatherLocation") else { return nil }
+            return try? JSONDecoder().decode(WeatherLocation.self, from: data)
+        }
+        set {
+            if let value = newValue, let data = try? JSONEncoder().encode(value) {
+                store.set(data, forKey: "weatherLocation")
+            } else {
+                store.removeObject(forKey: "weatherLocation")
+            }
+        }
+    }
     static var minuteChimes: Bool {
         get { store.object(forKey: "minuteChimes") as? Bool ?? true }
         set { store.set(newValue, forKey: "minuteChimes") }
@@ -73,6 +90,192 @@ enum Defaults {
     }
 }
 
+// MARK: - Weather (Open-Meteo)
+
+struct WeatherLocation: Codable, Equatable {
+    let name: String
+    let latitude: Double
+    let longitude: Double
+    let admin1: String?
+    let country: String?
+
+    var displayName: String {
+        var parts = [name]
+        for part in [admin1, country].compactMap({ $0 }) where !parts.contains(part) {
+            parts.append(part)
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
+struct WeatherReading: Codable {
+    let temperature_2m: Double
+    let weather_code: Int
+    let is_day: Int
+
+    var temperature: String {
+        String(format: "%.0f °C", temperature_2m.rounded() == 0 ? 0 : temperature_2m)
+    }
+
+    var symbol: String {
+        switch weather_code {
+        case 0: return is_day == 1 ? "sun.max" : "moon.stars"
+        case 1, 2: return is_day == 1 ? "cloud.sun" : "cloud.moon"
+        case 3: return "cloud"
+        case 45, 48: return "cloud.fog"
+        case 51, 53, 55: return "cloud.drizzle"
+        case 56, 57, 66, 67: return "cloud.sleet"
+        case 61, 63, 80, 81: return "cloud.rain"
+        case 65, 82: return "cloud.heavyrain"
+        case 71, 73, 75, 77, 85, 86: return "cloud.snow"
+        case 95, 96, 99: return "cloud.bolt.rain"
+        default: return "thermometer"
+        }
+    }
+}
+
+final class WeatherService {
+    private struct SearchResponse: Decodable { let results: [WeatherLocation]? }
+    private struct ForecastResponse: Decodable { let current: WeatherReading }
+    private struct Cached: Codable {
+        let location: WeatherLocation
+        let reading: WeatherReading
+        let fetchedAt: Date
+    }
+
+    private(set) var location = Defaults.weatherLocation
+    private(set) var reading: WeatherReading?
+    private(set) var fetchedAt: Date?
+    private(set) var failed = false
+    private(set) var loading = false
+    private var nextUpdate = Date.distantPast
+    private var request: URLSessionDataTask?
+    private var generation = 0
+
+    init() {
+        if let data = Defaults.store.data(forKey: "weatherCache"),
+           let cache = try? JSONDecoder().decode(Cached.self, from: data),
+           cache.location == location {
+            reading = cache.reading
+            fetchedAt = cache.fetchedAt
+        }
+    }
+
+    // Call on the main thread. The actual HTTP requests run asynchronously.
+    func setLocation(_ value: WeatherLocation) {
+        cancel()
+        location = value
+        Defaults.weatherLocation = value
+        Defaults.store.removeObject(forKey: "weatherCache")
+        reading = nil
+        fetchedAt = nil
+        failed = false
+        nextUpdate = .distantPast
+    }
+
+    func cancel() {
+        generation += 1
+        request?.cancel()
+        request = nil
+        loading = false
+    }
+
+    func updateIfNeeded(_ now: Date) {
+        guard Defaults.showWeather, let location = location,
+              !loading, now >= nextUpdate else { return }
+        var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        components.queryItems = [
+            URLQueryItem(name: "latitude", value: String(location.latitude)),
+            URLQueryItem(name: "longitude", value: String(location.longitude)),
+            URLQueryItem(name: "current", value: "temperature_2m,weather_code,is_day"),
+            URLQueryItem(name: "temperature_unit", value: "celsius")
+        ]
+        guard let url = components.url else { return }
+        loading = true
+        generation += 1
+        let id = generation
+        request = Self.fetch(url, as: ForecastResponse.self) { [weak self] result in
+            guard let self = self, self.generation == id else { return }
+            self.loading = false
+            self.request = nil
+            let now = Date()
+            switch result {
+            case .success(let response) where response.current.temperature_2m.isFinite:
+                self.reading = response.current
+                self.fetchedAt = now
+                self.failed = false
+                self.nextUpdate = now.addingTimeInterval(15 * 60)
+                let cache = Cached(location: location, reading: response.current, fetchedAt: now)
+                if let data = try? JSONEncoder().encode(cache) {
+                    Defaults.store.set(data, forKey: "weatherCache")
+                }
+            default:
+                // Keep the last reading, and retry after five minutes.
+                self.failed = true
+                self.nextUpdate = now.addingTimeInterval(5 * 60)
+            }
+        }
+    }
+
+    static func search(_ query: String, completion: @escaping (Result<[WeatherLocation], Error>) -> Void) {
+        var components = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+        components.queryItems = [
+            URLQueryItem(name: "name", value: query),
+            URLQueryItem(name: "count", value: "10"),
+            URLQueryItem(name: "language", value: Locale.current.languageCode ?? "en"),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let url = components.url else {
+            completion(.failure(URLError(.badURL)))
+            return
+        }
+        _ = fetch(url, as: SearchResponse.self) { result in
+            completion(result.map { $0.results ?? [] })
+        }
+    }
+
+    @discardableResult
+    private static func fetch<T: Decodable>(_ url: URL, as type: T.Type,
+                                             completion: @escaping (Result<T, Error>) -> Void) -> URLSessionDataTask {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+            let result: Result<T, Error>
+            if let error = error {
+                result = .failure(error)
+            } else if let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode), let data = data {
+                result = Result { try JSONDecoder().decode(type, from: data) }
+            } else {
+                result = .failure(URLError(.badServerResponse))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+        task.resume()
+        return task
+    }
+
+    var tooltip: String {
+        var lines = [location?.displayName ?? "No weather location selected"]
+        if let fetchedAt = fetchedAt {
+            lines.append("Last updated: " + DateFormatter.localizedString(
+                from: fetchedAt, dateStyle: .short, timeStyle: .short))
+        }
+        if failed { lines.append(reading == nil ? "Weather unavailable; will retry" : "Offline — last known reading") }
+        else if loading { lines.append("Updating…") }
+        lines.append("Click to change location")
+        lines.append("Weather data: Open-Meteo.com")
+        return lines.joined(separator: "\n")
+    }
+}
+
+// One click target for both the icon and the temperature.
+final class WeatherControl: NSStackView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        (NSApp.delegate as? AppDelegate)?.chooseWeatherLocation()
+    }
+}
+
 // MARK: - Clock view
 
 final class ClockView: NSView {
@@ -81,6 +284,11 @@ final class ClockView: NSView {
     private let stack = NSStackView()
     private let row = NSStackView()
     private let timerButton = NSButton()
+    private let weatherControl = WeatherControl(frame: .zero)
+    private let weatherIcon = NSImageView()
+    private let temperatureLabel = NSTextField(labelWithString: "— °C")
+    private var weatherSymbol = ""
+    private var weatherTooltipKey = ""
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -113,6 +321,15 @@ final class ClockView: NSView {
         row.alignment = .centerY
         row.addArrangedSubview(stack)
         row.addArrangedSubview(timerButton)
+
+        weatherControl.orientation = .horizontal
+        weatherControl.alignment = .centerY
+        weatherIcon.imageScaling = .scaleNone
+        temperatureLabel.isSelectable = false
+        weatherControl.addArrangedSubview(weatherIcon)
+        weatherControl.addArrangedSubview(temperatureLabel)
+        weatherControl.isHidden = !Defaults.showWeather
+        row.addArrangedSubview(weatherControl)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
         NSLayoutConstraint.activate([
@@ -171,6 +388,9 @@ final class ClockView: NSView {
             NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector
         ]]])
         timeLabel.font = NSFont(descriptor: tabular, size: pointSize) ?? base
+        temperatureLabel.font = timeLabel.font
+        weatherControl.spacing = size * 0.18
+        weatherSymbol = ""
         dateLabel.font = .systemFont(ofSize: max(10, size * 0.4), weight: .medium)
         dateLabel.isHidden = !Defaults.showDate
         row.spacing = size * 0.35
@@ -263,6 +483,30 @@ final class ClockView: NSView {
         if !Defaults.showBorder { layer?.removeAnimation(forKey: "pulse") }
     }
 
+    func updateWeather(_ weather: WeatherService) {
+        let visible = Defaults.showWeather
+        if weatherControl.isHidden != !visible { weatherControl.isHidden = !visible }
+        guard visible else { return }
+        let name = weather.reading?.symbol ?? "thermometer"
+        if name != weatherSymbol {
+            weatherSymbol = name
+            let config = NSImage.SymbolConfiguration(pointSize: CGFloat(Defaults.fontSize) * 0.85,
+                                                       weight: .semibold)
+            let image = NSImage(systemSymbolName: name, accessibilityDescription: "Weather")
+                ?? NSImage(systemSymbolName: "thermometer", accessibilityDescription: "Weather")
+            weatherIcon.image = image?.withSymbolConfiguration(config)
+        }
+        let value = weather.reading?.temperature ?? "— °C"
+        if temperatureLabel.stringValue != value { temperatureLabel.stringValue = value }
+        temperatureLabel.textColor = timeLabel.textColor
+        weatherIcon.contentTintColor = timeLabel.textColor
+        let tooltipKey = "\(weather.location?.displayName ?? "")|\(weather.fetchedAt?.timeIntervalSince1970 ?? 0)|\(weather.failed)|\(weather.loading)"
+        if weatherTooltipKey != tooltipKey {
+            weatherTooltipKey = tooltipKey
+            weatherControl.toolTip = weather.tooltip
+        }
+    }
+
     /// Size the window needs to fit the current text.
     func fittingContentSize() -> NSSize {
         let s = row.fittingSize
@@ -282,6 +526,10 @@ final class ClockView: NSView {
         let buttonPoint = timerButton.convert(point, from: self)
         if !timerButton.isHidden && timerButton.bounds.contains(buttonPoint) {
             return timerButton
+        }
+        if !weatherControl.isHidden {
+            let weatherPoint = weatherControl.convert(point, from: self)
+            if weatherControl.bounds.contains(weatherPoint) { return weatherControl }
         }
         return self
     }
@@ -399,6 +647,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastChimeSecond = -1
     var minutesChimed = 0
     let chimes = Chimes()
+    let weather = WeatherService()
+    private var choosingWeatherLocation = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel.contentView = clockView
@@ -426,6 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func tick() {
         let now = Date()
+        weather.updateIfNeeded(now)
         if case .running(let end) = countdown, now >= end {
             countdown = .finished(at: end)
             lastChimeSecond = -1
@@ -457,6 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clockView.update(now, countdown: "+" + format(Double(elapsed)), note: "Time's up!",
                              mode: .finished(flashOn: elapsed % 2 == 0))
         }
+        clockView.updateWeather(weather)
         resizeToFit()
     }
 
@@ -690,6 +942,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggle("Show Seconds", Defaults.showSeconds, #selector(toggleSeconds))
         toggle("24-Hour Time", Defaults.use24Hour, #selector(toggle24h))
         toggle("Show Date", Defaults.showDate, #selector(toggleDate))
+        toggle("Show Weather", Defaults.showWeather, #selector(toggleWeather))
+        action("Weather Location…", #selector(chooseWeatherLocation))
+        if Defaults.showWeather {
+            action("Weather data: Open-Meteo", #selector(openWeatherSource))
+        }
         toggle("Lock Position", Defaults.locked, #selector(toggleLock))
         toggle("Always on Top", Defaults.alwaysOnTop, #selector(toggleAlwaysOnTop))
         toggle("Show Background", Defaults.showBackground, #selector(toggleBackground))
@@ -758,6 +1015,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleSeconds() { Defaults.showSeconds.toggle(); refresh() }
     @objc func toggle24h() { Defaults.use24Hour.toggle(); refresh() }
     @objc func toggleDate() { Defaults.showDate.toggle(); refresh() }
+
+    @objc func toggleWeather() {
+        Defaults.showWeather.toggle()
+        if Defaults.showWeather {
+            weather.updateIfNeeded(Date())
+            refresh()
+            if weather.location == nil { chooseWeatherLocation() }
+        } else {
+            weather.cancel()
+            refresh()
+        }
+    }
+
+    @objc func openWeatherSource() {
+        if let url = URL(string: "https://open-meteo.com/") { NSWorkspace.shared.open(url) }
+    }
+
+    @objc func chooseWeatherLocation() {
+        guard !choosingWeatherLocation else { return }
+        choosingWeatherLocation = true
+        let alert = NSAlert()
+        alert.messageText = "Weather Location"
+        alert.informativeText = "Enter a city or postal code. Weather data is provided by Open-Meteo."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = weather.location?.name ?? ""
+        field.placeholderString = "e.g. Brno"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Search")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            choosingWeatherLocation = false
+            return
+        }
+        let query = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 2 else {
+            choosingWeatherLocation = false
+            NSSound.beep()
+            return
+        }
+        WeatherService.search(query) { [weak self] result in
+            guard let self = self else { return }
+            defer { self.choosingWeatherLocation = false }
+            switch result {
+            case .success(let locations) where !locations.isEmpty:
+                let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28), pullsDown: false)
+                picker.addItems(withTitles: locations.enumerated().map {
+                    "\($0.offset + 1). \($0.element.displayName)"
+                })
+                let choose = NSAlert()
+                choose.messageText = "Choose Weather Location"
+                choose.informativeText = "Select the matching city and region."
+                choose.accessoryView = picker
+                choose.addButton(withTitle: "Apply")
+                choose.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                guard choose.runModal() == .alertFirstButtonReturn,
+                      locations.indices.contains(picker.indexOfSelectedItem) else { return }
+                self.weather.setLocation(locations[picker.indexOfSelectedItem])
+                Defaults.showWeather = true
+                self.weather.updateIfNeeded(Date())
+                self.refresh()
+            default:
+                let errorAlert = NSAlert()
+                errorAlert.messageText = "Weather Location Not Found"
+                switch result {
+                case .failure(let error):
+                    errorAlert.informativeText = "Could not reach Open-Meteo: " + error.localizedDescription
+                default:
+                    errorAlert.informativeText = "No matching places. Try a different city or postal code."
+                }
+                errorAlert.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                errorAlert.runModal()
+            }
+        }
+    }
     @objc func toggleLock() { Defaults.locked.toggle(); refresh() }
     @objc func toggleAlwaysOnTop() { Defaults.alwaysOnTop.toggle(); refresh() }
     @objc func toggleBackground() { Defaults.showBackground.toggle(); refresh() }
