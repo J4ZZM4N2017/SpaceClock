@@ -56,6 +56,19 @@ The features that made the original useful are still here: the countdown timer, 
 
 It is still a small, native **Swift + AppKit** application, with no extra frameworks or web-based interface.
 
+### Current Weather
+
+Optionally display the current weather conditions and temperature in °C directly alongside the clock.
+
+- Native SF Symbols for weather conditions, including day and night variants.
+- Temperature follows the clock's font, size, color, and opacity.
+- Click the weather icon or temperature to select a location.
+- Weather data is automatically refreshed every 15 minutes.
+- The last known temperature is retained when offline.
+- Toggle visibility using **Show Weather** in the context menu.
+
+Weather data is provided by [Open-Meteo](https://open-meteo.com/). No API keys, location permissions, accounts, or additional dependencies are required for personal, non-commercial use.
+
 ## Build
 
 This fork uses the same single-file Swift approach as the original project. If you keep the original `build.sh` and project structure, replace `SpaceClock.swift` with the modified source and build using:
