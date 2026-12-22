@@ -59,6 +59,16 @@ enum Defaults {
         get { store.object(forKey: "cycleColors") as? Bool ?? true }
         set { store.set(newValue, forKey: "cycleColors") }
     }
+    static var fixedColor: NSColor {
+        get {
+            guard let rgb = store.array(forKey: "fixedColorRGB") as? [Double], rgb.count == 3 else { return .white }
+            return NSColor(srgbRed: CGFloat(rgb[0]), green: CGFloat(rgb[1]), blue: CGFloat(rgb[2]), alpha: 1)
+        }
+        set {
+            guard let rgb = newValue.usingColorSpace(.sRGB) else { return }
+            store.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "fixedColorRGB")
+        }
+    }
     static var opacity: Double {
         get { store.object(forKey: "opacity") as? Double ?? 0.85 }
         set { store.set(newValue, forKey: "opacity") }
@@ -412,7 +422,7 @@ final class ClockView: NSView {
 
     /// Same color for 22 seconds, then the next one; the first color when cycling is off.
     private func accentColor(_ now: Date) -> NSColor {
-        guard Defaults.cycleColors else { return Self.palette[0] }
+        guard Defaults.cycleColors else { return Defaults.fixedColor }
         let index = Int(now.timeIntervalSince1970 / 22) % Self.palette.count
         if index != lastColorIndex {
             if lastColorIndex != -1 && Defaults.showBorder { pulseBorder() }
@@ -443,7 +453,7 @@ final class ClockView: NSView {
 
         var background = NSColor.black.withAlphaComponent(0.65)
         let accent = accentColor(now)
-        var textColor = Defaults.cycleColors ? accent : NSColor.white
+        var textColor = accent
         var border = accent.withAlphaComponent(0.6)
         if let countdown {
             timeLabel.stringValue = countdown
@@ -652,7 +662,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel.contentView = clockView
-        panel.delegate = self
         panel.alphaValue = Defaults.opacity
         panel.isMovableByWindowBackground = false // Dragging is handled by ClockView.
 
@@ -662,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         refresh()
         positionInitially()
+        panel.delegate = self
         panel.orderFrontRegardless()
 
         // Tick several times a second so both the clock and a countdown change right on time.
@@ -953,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggle("Show Border", Defaults.showBorder, #selector(toggleBorder))
         toggle("Minute Chimes (Timer)", Defaults.minuteChimes, #selector(toggleMinuteChimes))
         toggle("Change Color Every 22s", Defaults.cycleColors, #selector(toggleCycleColors))
+        action("Fixed Color…", #selector(chooseFixedColor))
         menu.addItem(.separator())
 
         let sizeMenu = NSMenu()
@@ -1099,6 +1110,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleBorder() { Defaults.showBorder.toggle(); refresh() }
     @objc func toggleMinuteChimes() { Defaults.minuteChimes.toggle(); refresh() }
     @objc func toggleCycleColors() { Defaults.cycleColors.toggle(); refresh() }
+    @objc func chooseFixedColor() {
+        let picker = NSColorPanel.shared
+        picker.isContinuous = true
+        picker.showsAlpha = false
+        picker.color = Defaults.fixedColor
+        picker.setTarget(self)
+        picker.setAction(#selector(changeFixedColor(_:)))
+        NSApp.activate(ignoringOtherApps: true)
+        picker.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func changeFixedColor(_ sender: NSColorPanel) {
+        Defaults.fixedColor = sender.color
+        Defaults.cycleColors = false
+        refresh()
+    }
+
     @objc func resetPosition() { moveToTopRight() }
 
     @objc func setSize(_ sender: NSMenuItem) {
