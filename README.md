@@ -50,12 +50,6 @@ Opacity can now be selected in **10% increments from 10% to 100%**, rather than 
 
 All these preferences are saved between launches.
 
-## What hasn't changed?
-
-The features that made the original useful are still here: the countdown timer, timer presets and custom durations, minute chimes, color-changing clock, optional date and seconds, 12/24-hour display, draggable position, Spaces support, and menu-bar controls.
-
-It is still a small, native **Swift + AppKit** application, with no extra frameworks or web-based interface.
-
 ### Current Weather
 
 Optionally display the current weather conditions and temperature in °C directly alongside the clock.
@@ -68,6 +62,12 @@ Optionally display the current weather conditions and temperature in °C directl
 - Toggle visibility using **Show Weather** in the context menu.
 
 Weather data is provided by [Open-Meteo](https://open-meteo.com/). No API keys, location permissions, accounts, or additional dependencies are required for personal, non-commercial use.
+
+## What hasn't changed?
+
+The features that made the original useful are still here: the countdown timer, timer presets and custom durations, minute chimes, color-changing clock, optional date and seconds, 12/24-hour display, draggable position, Spaces support, and menu-bar controls.
+
+It is still a small, native **Swift + AppKit** application, with no extra frameworks or web-based interface.
 
 ## Build
 
