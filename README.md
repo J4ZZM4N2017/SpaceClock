@@ -24,8 +24,8 @@ This is a personal, slightly more customizable fork—not a redesign of the orig
 | Background | Always shown | Can be hidden |
 | Border | Always shown | Can be hidden independently |
 | Opacity | 100%, 85%, 60%, 40% | 10% to 100% in 10% steps |
-
-
+| Current weather and temperature | — | ✓ |
+| Custom fixed color | — | ✓ |
 
 
 ### A cleaner floating clock
@@ -62,6 +62,20 @@ Optionally display the current weather conditions and temperature in °C directl
 - Toggle visibility using **Show Weather** in the context menu.
 
 Weather data is provided by [Open-Meteo](https://open-meteo.com/). No API keys, location permissions, accounts, or additional dependencies are required for personal, non-commercial use.
+
+### Custom Fixed Color
+
+Choose a custom clock color using the native macOS Color Picker.
+
+- Select **Fixed Color…** from the context menu.
+- Color changes are applied instantly to the clock, timer, and weather display.
+- Selecting a fixed color automatically disables automatic color cycling.
+- The selected color is saved across application restarts.
+- Re-enable **Change Color Every 22s** to restore automatic color cycling.
+
+### Multi-Monitor Position Persistence
+
+The clock remembers its position across application restarts, including placement on secondary displays. Fixed an initialization issue that could cause the clock to return to the primary display.
 
 ## What hasn't changed?
 
